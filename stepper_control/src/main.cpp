@@ -5,7 +5,7 @@ constexpr uint8_t MOTOR_PINS[] = {8, 9, 11, 10};  // ULN2003 IN1..IN4
 constexpr uint16_t DEFAULT_SPEED = 300;
 constexpr uint16_t MAX_SPEED = 700;
 constexpr unsigned long HOLD_TIMEOUT_MS = 35000UL;
-constexpr unsigned long CONTINUOUS_TIMEOUT_MS = 60000UL;
+constexpr unsigned long CONTINUOUS_TIMEOUT_MS = 300000UL;
 
 // Two energized coils give the geared 28BYJ-48 better low-speed torque than
 // the single/dual-coil half-step pattern. Each row is one full motor step.

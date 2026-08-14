@@ -24,6 +24,7 @@ class StepperGUI:
     BAUD_RATE = 115200
     CAMERA_REQUIRED_STATES = {
         ExperimentState.ADVANCING,
+        ExperimentState.CLEARING_GLARE,
         ExperimentState.VERIFYING,
         ExperimentState.HOLDING,
         ExperimentState.REARMING,
@@ -103,18 +104,76 @@ class StepperGUI:
         ttk.Label(preview_frame, textvariable=self.detection_status).grid(row=1, column=0, sticky="w", pady=(5, 0))
         main.add(preview_frame, weight=3)
 
-        controls = ttk.Frame(main, padding=(8, 0, 0, 0))
+        controls_pane = ttk.Frame(main)
+        controls_pane.columnconfigure(0, weight=1)
+        controls_pane.rowconfigure(0, weight=1)
+        frame_background = ttk.Style().lookup("TFrame", "background") or self.root.cget("background")
+        self.controls_canvas = tk.Canvas(
+            controls_pane,
+            background=frame_background,
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        controls_scrollbar = ttk.Scrollbar(
+            controls_pane,
+            orient="vertical",
+            command=self.controls_canvas.yview,
+        )
+        self.controls_canvas.configure(yscrollcommand=controls_scrollbar.set)
+        self.controls_canvas.grid(row=0, column=0, sticky="nsew")
+        controls_scrollbar.grid(row=0, column=1, sticky="ns")
+
+        controls = ttk.Frame(self.controls_canvas, padding=(8, 0, 8, 0))
         controls.columnconfigure(0, weight=1)
+        controls_window = self.controls_canvas.create_window(
+            (0, 0), window=controls, anchor="nw"
+        )
+        controls.bind(
+            "<Configure>",
+            lambda _event: self.controls_canvas.configure(
+                scrollregion=self.controls_canvas.bbox("all")
+            ),
+        )
+        self.controls_canvas.bind(
+            "<Configure>",
+            lambda event: self.controls_canvas.itemconfigure(
+                controls_window, width=event.width
+            ),
+        )
+        self._build_run_controls(controls)
         self._build_manual_controls(controls)
         self._build_camera_settings(controls)
         self._build_detection_settings(controls)
         self._build_experiment_settings(controls)
-        self._build_run_controls(controls)
-        main.add(controls, weight=2)
+        self._bind_control_mousewheel(controls_pane)
+        main.add(controls_pane, weight=2)
+
+    def _bind_control_mousewheel(self, widget) -> None:
+        """Let the wheel scroll the control pane from any child control."""
+        widget.bind("<MouseWheel>", self._scroll_controls, add="+")
+        widget.bind("<Button-4>", self._scroll_controls, add="+")
+        widget.bind("<Button-5>", self._scroll_controls, add="+")
+        for child in widget.winfo_children():
+            self._bind_control_mousewheel(child)
+
+    def _scroll_controls(self, event):
+        if getattr(event, "num", None) == 4:
+            units = -1
+        elif getattr(event, "num", None) == 5:
+            units = 1
+        else:
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return None
+            units = -int(delta / 120)
+            if units == 0:
+                units = -1 if delta > 0 else 1
+        self.controls_canvas.yview_scroll(units, "units")
+        return "break"
 
     def _build_manual_controls(self, parent) -> None:
         box = ttk.LabelFrame(parent, text="Manual motor control", padding=8)
-        box.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        box.grid(row=1, column=0, sticky="ew", pady=6)
         for column in range(5):
             box.columnconfigure(column, weight=1)
         definitions = [
@@ -142,7 +201,7 @@ class StepperGUI:
 
     def _build_camera_settings(self, parent) -> None:
         box = ttk.LabelFrame(parent, text="Camera", padding=8)
-        box.grid(row=1, column=0, sticky="ew", pady=6)
+        box.grid(row=2, column=0, sticky="ew", pady=6)
         box.columnconfigure(1, weight=1)
         self.exposure_us = tk.IntVar(value=10_000)
         self.camera_fps = tk.DoubleVar(value=20.0)
@@ -153,7 +212,7 @@ class StepperGUI:
 
     def _build_detection_settings(self, parent) -> None:
         box = ttk.LabelFrame(parent, text="Red-mask detection", padding=8)
-        box.grid(row=2, column=0, sticky="ew", pady=6)
+        box.grid(row=3, column=0, sticky="ew", pady=6)
         box.columnconfigure(1, weight=1)
         self.hue_width = tk.IntVar(value=10)
         self.minimum_saturation = tk.IntVar(value=100)
@@ -166,22 +225,24 @@ class StepperGUI:
 
     def _build_experiment_settings(self, parent) -> None:
         box = ttk.LabelFrame(parent, text="Automation", padding=8)
-        box.grid(row=3, column=0, sticky="ew", pady=6)
+        box.grid(row=4, column=0, sticky="ew", pady=6)
         box.columnconfigure(1, weight=1)
         self.advance_steps = tk.IntVar(value=2048)
         self.batch_limit = tk.IntVar(value=25)
         self.stable_ms = tk.IntVar(value=500)
         self.loss_ms = tk.IntVar(value=250)
         self.max_hold_s = tk.DoubleVar(value=30.0)
+        self.post_detection_turns = tk.DoubleVar(value=0.25)
         self._entry_row(box, 0, "Steps per search rotation", self.advance_steps)
         self._entry_row(box, 1, "Batch limit (rotations/traps)", self.batch_limit)
         self._entry_row(box, 2, "Stable detection (ms)", self.stable_ms)
         self._entry_row(box, 3, "Stable loss (ms)", self.loss_ms)
         self._entry_row(box, 4, "Maximum hold (s)", self.max_hold_s)
-        ttk.Label(box, text="Output directory").grid(row=5, column=0, sticky="w", pady=(4, 0))
+        self._entry_row(box, 5, "Travel after detection (turns)", self.post_detection_turns)
+        ttk.Label(box, text="Output directory").grid(row=6, column=0, sticky="w", pady=(4, 0))
         self.output_directory = tk.StringVar(value=str(Path.cwd() / "captures"))
-        ttk.Entry(box, textvariable=self.output_directory).grid(row=5, column=1, sticky="ew", padx=5, pady=(4, 0))
-        ttk.Button(box, text="Browse", command=self.choose_output).grid(row=5, column=2, pady=(4, 0))
+        ttk.Entry(box, textvariable=self.output_directory).grid(row=6, column=1, sticky="ew", padx=5, pady=(4, 0))
+        ttk.Button(box, text="Browse", command=self.choose_output).grid(row=6, column=2, pady=(4, 0))
 
     @staticmethod
     def _entry_row(parent, row: int, label: str, variable) -> None:
@@ -189,18 +250,35 @@ class StepperGUI:
         ttk.Entry(parent, textvariable=variable, width=12).grid(row=row, column=1, sticky="ew", padx=5, pady=2)
 
     def _build_run_controls(self, parent) -> None:
-        box = ttk.LabelFrame(parent, text="Experiment", padding=8)
-        box.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        box = ttk.LabelFrame(parent, text="Detection / trapping loop", padding=8)
+        box.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         box.columnconfigure(0, weight=1)
         box.columnconfigure(1, weight=1)
-        self.start_button = ttk.Button(box, text="Start batch (sets current position home)", command=self.start_experiment)
-        self.start_button.grid(row=0, column=0, columnspan=2, sticky="ew")
-        self.abort_button = ttk.Button(box, text="Emergency stop / Abort", command=self.abort_experiment, state="disabled")
-        self.abort_button.grid(row=1, column=0, sticky="ew", pady=(5, 0), padx=(0, 2))
+        ttk.Label(
+            box,
+            text="Move the motor to the desired starting position, then start. "
+                 "That position becomes software home for this run.",
+            wraplength=420,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.start_button = ttk.Button(
+            box,
+            text="Set Home & Start Detection / Trapping",
+            command=self.start_experiment,
+        )
+        self.start_button.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.abort_button = ttk.Button(
+            box,
+            text="Stop Detection / Trapping",
+            command=self.abort_experiment,
+            state="disabled",
+        )
+        self.abort_button.grid(row=2, column=0, sticky="ew", pady=(5, 0), padx=(0, 2))
         self.confirm_button = ttk.Button(box, text="Confirm re-home", command=self.confirm_rehome, state="disabled")
-        self.confirm_button.grid(row=1, column=1, sticky="ew", pady=(5, 0), padx=(2, 0))
+        self.confirm_button.grid(row=2, column=1, sticky="ew", pady=(5, 0), padx=(2, 0))
         self.run_status = tk.StringVar(value="Idle")
-        ttk.Label(box, textvariable=self.run_status, wraplength=420).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(box, textvariable=self.run_status, wraplength=420).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(6, 0)
+        )
 
     def _build_log(self) -> None:
         frame = ttk.LabelFrame(self.root, text="Event log", padding=5)
@@ -360,9 +438,13 @@ class StepperGUI:
                 stable_seconds=int(self.stable_ms.get()) / 1000.0,
                 loss_stable_seconds=int(self.loss_ms.get()) / 1000.0,
                 max_hold_seconds=float(self.max_hold_s.get()),
+                post_detection_turns=float(self.post_detection_turns.get()),
             )
             config.validate()
-            if abs(config.advance_steps) * config.max_advances > 2_000_000_000:
+            maximum_travel = (
+                abs(config.advance_steps) + abs(config.post_detection_steps)
+            ) * config.max_advances
+            if maximum_travel > 2_000_000_000:
                 raise ValueError("Batch travel exceeds the Arduino's signed position range")
             metadata = {
                 "schema_version": 1,
@@ -378,6 +460,8 @@ class StepperGUI:
                 "stable_ms": self.stable_ms.get(),
                 "loss_stable_ms": self.loss_ms.get(),
                 "max_hold_s": config.max_hold_seconds,
+                "post_detection_turns": config.post_detection_turns,
+                "post_detection_steps": config.post_detection_steps,
                 "red_mask": red_config.__dict__,
                 "position_is_open_loop_estimate": True,
             }
@@ -389,7 +473,6 @@ class StepperGUI:
         self.experiment = ExperimentController(
             config=config,
             move_relative=self._move_relative,
-            resume_move=self._resume_move,
             hold_motor=self._hold_motor,
             stop_motor=lambda: self.send("STOP", warn=False),
             return_home=self._return_home,
@@ -415,14 +498,6 @@ class StepperGUI:
     def _move_relative(self, steps: int) -> None:
         speed = self.forward_speed.get() if steps > 0 else self.reverse_speed.get()
         if not self.send(f"MOVE_REL {steps}", warn=False):
-            raise RuntimeError("serial write failed")
-        self.move_deadline = time.monotonic() + abs(steps) / max(1, speed) + 5.0
-        self.hold_deadline = None
-
-    def _resume_move(self) -> None:
-        steps = self.experiment.config.advance_steps if self.experiment else self.advance_steps.get()
-        speed = self.forward_speed.get() if steps > 0 else self.reverse_speed.get()
-        if not self.send("RESUME", warn=False):
             raise RuntimeError("serial write failed")
         self.move_deadline = time.monotonic() + abs(steps) / max(1, speed) + 5.0
         self.hold_deadline = None
@@ -616,31 +691,36 @@ class StepperGUI:
                 self.camera_button.configure(text="Connect camera", state="normal")
                 if self.pending_start:
                     self._cancel_pending_start("camera disconnected while arming")
-        newest = None
+        pending_frames = []
         while True:
             try:
-                newest = worker.frames.get_nowait()
+                pending_frames.append(worker.frames.get_nowait())
             except queue.Empty:
                 break
-        if newest is None:
+        if not pending_frames:
             return
         try:
-            detection = detect_red(newest.bgr, self.active_red_config or self._red_config())
+            red_config = self.active_red_config or self._red_config()
+            red_config.validate()
         except (ValueError, tk.TclError) as exc:
             self.detection_status.set(f"Detector setting error: {exc}")
             return
-        now = time.monotonic()
-        self.latest_frame = newest.bgr
-        self.latest_detection = detection
-        self.latest_frame_number = newest.frame_count
-        self.latest_frame_time = now
+
+        for frame in pending_frames:
+            detection = detect_red(frame.bgr, red_config)
+            self.latest_frame = frame.bgr
+            self.latest_detection = detection
+            self.latest_frame_number = frame.frame_count
+            self.latest_frame_time = frame.captured_at
+            if self.experiment and self.experiment.is_active:
+                self.experiment.on_detection(frame.captured_at, detection.present)
+
+        newest = pending_frames[-1]
         self.detection_status.set(
             f"Detector: {'RED PRESENT' if detection.present else 'clear'} | "
             f"largest blob {detection.largest_area:.0f} px | frame {newest.frame_count}"
         )
         self._show_preview(detection.annotated_bgr)
-        if self.experiment and self.experiment.is_active:
-            self.experiment.on_detection(now, detection.present)
 
     def _show_preview(self, bgr) -> None:
         rgb = bgr[:, :, ::-1]
@@ -671,7 +751,11 @@ class StepperGUI:
             )
             return
         if (
-            self.experiment.state in {ExperimentState.ADVANCING, ExperimentState.REARMING}
+            self.experiment.state in {
+                ExperimentState.ADVANCING,
+                ExperimentState.CLEARING_GLARE,
+                ExperimentState.REARMING,
+            }
             and self.move_deadline is not None
             and now >= self.move_deadline
         ):

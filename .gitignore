@@ -1,6 +1,7 @@
 # Byte-compiled / optimized / DLL files
 __pycache__/
 stepper_control/captures/
+captures/
 *.py[codz]
 *$py.class
 

@@ -10,6 +10,7 @@ from typing import Callable
 class ExperimentState(Enum):
     IDLE = auto()
     ADVANCING = auto()
+    CLEARING_GLARE = auto()
     VERIFYING = auto()
     HOLDING = auto()
     REARMING = auto()
@@ -24,10 +25,11 @@ class ExperimentState(Enum):
 class ExperimentConfig:
     advance_steps: int = 2048
     target_traps: int = 25
-    stable_seconds: float = 0.5
+    stable_seconds: float = 1.5
     loss_stable_seconds: float = 0.25
     max_hold_seconds: float = 30.0
     max_advances: int = 25
+    post_detection_turns: float = 0.25
 
     def validate(self) -> None:
         if not 1 <= abs(self.advance_steps) <= 1_000_000:
@@ -42,6 +44,13 @@ class ExperimentConfig:
             raise ValueError("Maximum hold time must be between 0 and 30 seconds")
         if self.stable_seconds + self.max_hold_seconds > 32:
             raise ValueError("Stable-detection plus hold time must not exceed 32 seconds")
+        if not 0 < self.post_detection_turns <= 1:
+            raise ValueError("Post-detection travel must be greater than 0 and at most 1 turn")
+
+    @property
+    def post_detection_steps(self) -> int:
+        steps = max(1, round(abs(self.advance_steps) * self.post_detection_turns))
+        return steps if self.advance_steps > 0 else -steps
 
 
 class ExperimentController:
@@ -55,7 +64,6 @@ class ExperimentController:
         self,
         config: ExperimentConfig,
         move_relative: Callable[[int], None],
-        resume_move: Callable[[], None],
         hold_motor: Callable[[], None],
         stop_motor: Callable[[], None],
         return_home: Callable[[], None],
@@ -66,7 +74,6 @@ class ExperimentController:
         config.validate()
         self.config = config
         self._move_relative = move_relative
-        self._resume_move = resume_move
         self._hold_motor = hold_motor
         self._stop_motor = stop_motor
         self._return_home = return_home
@@ -80,6 +87,8 @@ class ExperimentController:
         self._hold_since: float | None = None
         self._lost_since: float | None = None
         self._rearm_wait_since: float | None = None
+        self._rearm_clear_seen = False
+        self._rearm_latest_present = True
 
     @property
     def is_active(self) -> bool:
@@ -114,29 +123,14 @@ class ExperimentController:
     def on_detection(self, now: float, present: bool) -> None:
         if self.state == ExperimentState.ADVANCING:
             if present:
-                # Stop at first sighting so the candidate is not swept away
-                # while the stability timer is running.
-                try:
-                    self._hold_motor()
-                except Exception as exc:
-                    self.abort(f"could not hold motor: {exc}")
-                    return
-                # Start the 500 ms clock only after firmware acknowledges
-                # that HOLD has stopped the motor.
-                self._candidate_since = None
-                self.state = ExperimentState.VERIFYING
-                self._log_event("candidate_detected", "motor stopped")
+                self._begin_glare_clearance()
             return
 
         if self.state == ExperimentState.VERIFYING:
             if not present:
                 self._log_event("candidate_rejected", "red mask disappeared")
-                self.state = ExperimentState.ADVANCING
                 self._candidate_since = None
-                try:
-                    self._resume_move()
-                except Exception as exc:
-                    self.abort(f"could not resume move: {exc}")
+                self._begin_advance()
             elif self._candidate_since is not None and now - self._candidate_since >= self.config.stable_seconds:
                 next_trap = self.trap_count + 1
                 try:
@@ -160,23 +154,33 @@ class ExperimentController:
                 self._finish_hold("particle_lost")
 
         if self.state == ExperimentState.REARMING:
-            if present:
-                self._lost_since = None
-            elif self._lost_since is None:
-                self._lost_since = now
-            elif now - self._lost_since >= self.config.loss_stable_seconds:
-                self.state = ExperimentState.ADVANCING
-                self._lost_since = None
-                self._log_event("detector_rearmed", "particle cleared")
+            self._rearm_latest_present = present
+            if not present and not self._rearm_clear_seen:
+                # The slide can obscure the beam for less than the normal loss
+                # debounce. Remember even one clear frame, but finish this
+                # bounded move before issuing another command so acknowledgements
+                # cannot be confused with the next move.
+                self._rearm_clear_seen = True
+                self._log_event("detector_reset_seen", "clear frame latched during rearm move")
 
         if self.state == ExperimentState.REARM_WAITING_CLEAR:
-            if present:
-                self._lost_since = None
-            elif self._lost_since is None:
-                self._lost_since = now
-            elif now - self._lost_since >= self.config.loss_stable_seconds:
-                self._log_event("detector_rearmed", "particle cleared after move")
+            if not present:
+                self._log_event("detector_rearmed", "clear frame observed after rearm move")
                 self._begin_advance()
+
+    def _begin_glare_clearance(self, rearmed: bool = False) -> None:
+        """Continue past a candidate before stopping for verification."""
+        self.state = ExperimentState.CLEARING_GLARE
+        self._candidate_since = None
+        extra_steps = self.config.post_detection_steps
+        detail = f"continuing {extra_steps} steps before verification"
+        if rearmed:
+            detail = f"new candidate after rearm reset; {detail}"
+        self._log_event("candidate_detected", detail)
+        try:
+            self._move_relative(extra_steps)
+        except Exception as exc:
+            self.abort(f"could not continue past detected candidate: {exc}")
 
     def tick(self, now: float) -> None:
         if (
@@ -205,6 +209,8 @@ class ExperimentController:
             self.advance_count += 1
             self._lost_since = None
             self._rearm_wait_since = None
+            self._rearm_clear_seen = False
+            self._rearm_latest_present = True
             self._log_event("rearm_advance_started", f"advance={self.advance_count}")
             try:
                 self._move_relative(self.config.advance_steps)
@@ -222,6 +228,14 @@ class ExperimentController:
     def on_motor_line(self, line: str, now: float | None = None) -> None:
         if line.startswith("ERR") and self.is_active:
             self.abort(f"motor error: {line}")
+        elif line == "OK move complete" and self.state == ExperimentState.CLEARING_GLARE:
+            self.state = ExperimentState.VERIFYING
+            self._candidate_since = None
+            self._log_event("glare_clearance_complete", "motor stopped; requesting hold")
+            try:
+                self._hold_motor()
+            except Exception as exc:
+                self.abort(f"could not hold motor: {exc}")
         elif line == "OK holding" and self.state == ExperimentState.VERIFYING:
             self._candidate_since = 0.0 if now is None else now
             self._log_event("candidate_stationary", "stability timer started")
@@ -230,10 +244,20 @@ class ExperimentController:
             # bounded moves so STOP and position accounting remain reliable.
             self._begin_advance()
         elif line == "OK move complete" and self.state == ExperimentState.REARMING:
-            self.state = ExperimentState.REARM_WAITING_CLEAR
-            self._rearm_wait_since = None
-            self._lost_since = None
-            self._log_event("rearm_move_complete", "waiting briefly for particle to clear")
+            if self._rearm_clear_seen and self._rearm_latest_present:
+                self._log_event(
+                    "detector_rearmed",
+                    "clear frame was followed by a new particle during rearm move",
+                )
+                self._begin_glare_clearance(rearmed=True)
+            elif self._rearm_clear_seen:
+                self._log_event("detector_rearmed", "rearm move completed clear")
+                self._begin_advance()
+            else:
+                self.state = ExperimentState.REARM_WAITING_CLEAR
+                self._rearm_wait_since = None
+                self._lost_since = None
+                self._log_event("rearm_move_complete", "waiting briefly for particle to clear")
         elif line in {"OK home reached", "OK already home"} and self.state == ExperimentState.HOMING:
             self.state = ExperimentState.COMPLETE
             self._log_event("experiment_complete", f"traps={self.trap_count}")

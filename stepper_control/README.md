@@ -7,14 +7,16 @@ This project controls a Keyestudio 5 V 28BYJ-48 stepper/ULN2003 assembly and a T
 Starting a batch makes the current motor position software home, then:
 
 1. Move the slide forward by one bounded search rotation (default: 2048 full steps).
-2. If a red candidate appears, stop immediately and require it to remain present for 500 ms.
+2. If a red candidate appears, keep moving for another 0.25 turns by default so slide glare leaves the trap region, then stop and require the candidate to remain present for 500 ms.
 3. Save one lossless trap-region PNG, its binary mask, and an event row when the trap is confirmed.
 4. Keep the motor stopped until red is absent for 250 ms or the 30 s hold limit expires.
-5. Advance again. After a timeout, red is ignored until the old particle clears, preventing duplicate captures.
+5. Advance again. After a timeout, red is ignored until the old particle clears. Even a single clear camera frame is latched during this re-arm move, so a new particle trapped immediately afterward is treated as a new candidate rather than a duplicate.
 6. Stop when either 25 traps are confirmed or 25 search rotations have begun.
 7. Ask the operator before issuing `RETURN_HOME`.
 
 If one bounded rotation completes without a trap, the next rotation begins automatically until the batch limit is reached. Camera loss, stale frames, an Arduino reset, a serial error, an image-write failure, or the Emergency Stop button aborts the run and stops the motor.
+
+The **Travel after detection (turns)** setting controls the glare-clearance move. Its default value of `0.25` is one quarter of **Steps per search rotation** and follows the configured movement direction.
 
 ## Motor wiring and firmware
 
@@ -74,7 +76,7 @@ python stepper_gui.py
 
 You can verify Tcl/Tk before launching with `python -m tkinter`, which should open a small test window. If it reports that `init.tcl` is missing, modify/reinstall Python and enable **Tcl/Tk and IDLE**.
 
-Connect the Arduino and camera, tune the red-mask thresholds against the live preview, choose an output directory, and press **Start batch**. Starting deliberately overwrites software home with the current position.
+Connect the Arduino and camera, tune the red-mask thresholds against the live preview, choose an output directory, move the motor to the desired starting position, and press **Set Home & Start Detection / Trapping**. Starting deliberately overwrites software home with the current position. Use **Stop Detection / Trapping** to abort the loop and stop the motor at any time.
 
 The default 2048 steps/revolution is only nominal for a geared 28BYJ-48. Calibrate `Steps per search rotation` for the actual gearbox, coupling, and slide geometry. A practical initial speed is 100-400 full steps/s.
 

@@ -6,6 +6,7 @@ import os
 import queue
 import struct
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,7 @@ class CameraError(RuntimeError):
 class CameraFrame:
     bgr: object
     frame_count: int
+    captured_at: float
 
 
 def configure_dll_search_path() -> None:
@@ -126,7 +128,11 @@ class ThorlabsCamera:
             maximum = max(1, (1 << self.bit_depth) - 1)
             mono = np.clip(raw.astype(np.float32) * (255.0 / maximum), 0, 255).astype(np.uint8)
             bgr = np.repeat(mono[:, :, None], 3, axis=2)
-        return CameraFrame(bgr=bgr, frame_count=int(frame.frame_count))
+        return CameraFrame(
+            bgr=bgr,
+            frame_count=int(frame.frame_count),
+            captured_at=time.monotonic(),
+        )
 
     def close(self) -> None:
         if self.camera is not None:
@@ -144,14 +150,16 @@ class ThorlabsCamera:
 
 
 class CameraWorker(threading.Thread):
-    """Camera thread that drops stale frames instead of building latency."""
+    """Camera thread with a short bounded history for transient detection."""
 
     def __init__(self, serial_number: str, exposure_us: int, frame_rate: float) -> None:
         super().__init__(daemon=True)
         self.requested_serial = serial_number
         self.exposure_us = exposure_us
         self.frame_rate = frame_rate
-        self.frames: queue.Queue[CameraFrame] = queue.Queue(maxsize=1)
+        # Preserve brief clear frames during re-arming. The bounded queue still
+        # prevents an unresponsive GUI from accumulating unlimited image data.
+        self.frames: queue.Queue[CameraFrame] = queue.Queue(maxsize=8)
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.stop_requested = threading.Event()
 
